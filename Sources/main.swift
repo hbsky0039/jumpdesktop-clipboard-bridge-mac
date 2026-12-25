@@ -26,13 +26,15 @@ private func printUsage() {
       --viewer-bundle-id <prefix> 指定远程桌面客户端 Bundle ID 前缀（默认: \(BridgeProtocol.defaultViewerBundlePrefix)）
       --max-image-mb <N>          单张图片最大传输体积 MB（默认: 8，超出自动压缩/降级）
       --poll-ms <ms>              剪贴板轮询间隔毫秒（默认: 150）
-      --ack-hold-ms <ms>          接收端发送 ACK 后的保持窗口毫秒（默认: 400）
-      --ack-timeout-ms <ms>       双向回传等待对端 ACK 超时毫秒（默认: 1600）
+      --restore-delay-ms <ms>     发送后自动恢复本地纯图片剪贴板的窗口毫秒（默认: 1200）
+      --send-ack                  [兼容旧版] 接收端写入图片前回发 ACK 文本（默认关闭，防止快按 Cmd+V 粘出 ACK）
+      --no-transient-markers      不附加 org.nspasteboard.TransientType 标记（默认开启，避免污染 Paste/Maccy/Raycast 历史）
+      --ack-hold-ms <ms>          [仅 --send-ack 生效] ACK 保持窗口毫秒（默认: 350）
       --log-file <path>           同时写入日志文件
       --verbose                   输出详细调试日志
 
     push 选项:
-      --ack-timeout-ms <ms>       独立模式下等待 ACK 超时毫秒（默认: 2500）
+      --restore-delay-ms <ms>     独立模式下发送后自动恢复剪贴板的等待毫秒（默认: 1800）
       --max-image-mb <N>          最大图片体积 MB（默认: 8）
     """
     print(text)
@@ -60,6 +62,12 @@ private func parseConfig(from args: [String]) -> BridgeConfig? {
         case "--verbose":
             config.verbose = true
             i += 1
+        case "--send-ack":
+            config.sendAck = true
+            i += 1
+        case "--no-transient-markers":
+            config.markTransient = false
+            i += 1
         case "--viewer-bundle-id":
             guard i + 1 < args.count else { return nil }
             config.viewerBundlePrefix = args[i + 1]
@@ -85,12 +93,12 @@ private func parseConfig(from args: [String]) -> BridgeConfig? {
             }
             config.ackHoldSeconds = ms / 1000.0
             i += 2
-        case "--ack-timeout-ms":
+        case "--restore-delay-ms", "--ack-timeout-ms":
             guard i + 1 < args.count, let ms = Double(args[i + 1]), ms >= 300 else {
-                fputs("错误: --ack-timeout-ms 需要 >= 300 的数字\n", stderr)
+                fputs("错误: \(arg) 需要 >= 300 的数字\n", stderr)
                 return nil
             }
-            config.hostAckTimeoutSeconds = ms / 1000.0
+            config.restoreDelaySeconds = ms / 1000.0
             i += 2
         case "--log-file":
             guard i + 1 < args.count else { return nil }
@@ -234,8 +242,8 @@ final class DaemonRunner: NSObject {
 
 private func runManualPush(args: [String]) -> Int32 {
     guard var config = parseConfig(from: args) else { return 2 }
-    if args.firstIndex(of: "--ack-timeout-ms") == nil {
-        config.hostAckTimeoutSeconds = 2.5
+    if args.firstIndex(of: "--restore-delay-ms") == nil && args.firstIndex(of: "--ack-timeout-ms") == nil {
+        config.restoreDelaySeconds = 1.8
     }
 
     if let daemonPid = isDaemonRunning() {
@@ -251,12 +259,12 @@ private func runManualPush(args: [String]) -> Int32 {
 
     let logger = BridgeLogger(verbose: true)
     let engine = ClipboardBridgeEngine(config: config, logger: logger)
-    guard engine.pushCurrentClipboardImage(timeoutSeconds: config.hostAckTimeoutSeconds) else {
+    guard engine.pushCurrentClipboardImage(timeoutSeconds: config.restoreDelaySeconds) else {
         fputs("当前剪贴板没有可发送的图片。\n", stderr)
         return 1
     }
 
-    let deadline = Date().addingTimeInterval(config.hostAckTimeoutSeconds + 0.3)
+    let deadline = Date().addingTimeInterval(config.restoreDelaySeconds + 0.3)
     while Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         engine.pollClipboard()

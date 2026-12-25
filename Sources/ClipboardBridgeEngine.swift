@@ -17,13 +17,13 @@ final class ClipboardBridgeEngine {
         case manualPush
     }
 
-    private struct PendingSend {
+    private struct SentRecord {
         let payloadId: String
         let snapshot: ClipboardSnapshot
         let imageHash: String
         let trigger: SendTrigger
         let startedAt: Date
-        var acknowledged: Bool
+        var restored: Bool
     }
 
     private struct CachedReceivedPayload {
@@ -54,9 +54,10 @@ final class ClipboardBridgeEngine {
     private(set) var lastEvent: String = "就绪"
 
     private var lastObservedChangeCount: Int
-    private var pendingSend: PendingSend?
+    private var activeSendId: String?
+    private var recentSentRecords: [String: SentRecord] = [:]
     private var pendingHostSendToken: AnyObject?
-    private var pendingHostTimeoutToken: AnyObject?
+    private var pendingRestoreToken: AnyObject?
     private var pendingReceiveCommit: PendingReceiveCommit?
 
     // Loop prevention & duplicate suppression state
@@ -67,10 +68,10 @@ final class ClipboardBridgeEngine {
     private var cachedImageHash: String?
 
     // Cache bounds
-    private let maxRecentPayloads = 8
-    private let recentPayloadTTL: TimeInterval = 20.0
-    private let acknowledgedSendTTL: TimeInterval = 15.0
-    private let maxReAckCount = 3
+    private let maxRecentPayloads = 12
+    private let recentPayloadTTL: TimeInterval = 30.0
+    private let recentSentTTL: TimeInterval = 60.0
+    private let maxReAckCount = 2
 
     init(
         config: BridgeConfig,
@@ -105,10 +106,13 @@ final class ClipboardBridgeEngine {
         isPaused = paused
         if paused {
             cancelPendingHostSend()
+            cancelPendingRestore()
             cancelPendingReceiveCommit()
-            if let send = pendingSend, !send.acknowledged {
-                restoreSnapshot(send.snapshot, reason: "暂停时恢复原始剪贴板")
-                pendingSend = nil
+            if let sendId = activeSendId, var record = recentSentRecords[sendId], !record.restored {
+                restoreSnapshot(record.snapshot, reason: "暂停时恢复原始剪贴板")
+                record.restored = true
+                recentSentRecords[sendId] = record
+                activeSendId = nil
             }
             updateStatus("已暂停")
         } else {
@@ -128,7 +132,9 @@ final class ClipboardBridgeEngine {
 
     func isJumpViewerActive() -> Bool {
         guard let bundleId = workspace.frontmostBundleIdentifier else { return false }
-        return bundleId == config.viewerBundlePrefix || bundleId.hasPrefix(config.viewerBundlePrefix + ".") || bundleId.hasPrefix(config.viewerBundlePrefix + "-")
+        return bundleId == config.viewerBundlePrefix
+            || bundleId.hasPrefix(config.viewerBundlePrefix + ".")
+            || bundleId.hasPrefix(config.viewerBundlePrefix + "-")
     }
 
     func pollClipboard() {
@@ -155,13 +161,13 @@ final class ClipboardBridgeEngine {
             updateStatus("当前剪贴板无图片")
             return false
         }
-        let timeout = timeoutSeconds ?? max(config.hostAckTimeoutSeconds, 2.2)
-        return publishImagePayload(trigger: .manualPush, restoreTimeout: timeout)
+        let timeout = timeoutSeconds ?? max(config.restoreDelaySeconds, 1.8)
+        return publishImagePayload(trigger: .manualPush, explicitRestoreDelay: timeout)
     }
 
     func processClipboard(reason: String) {
         guard !isPaused else { return }
-        pruneRecentPayloads()
+        pruneCaches()
 
         let types = pasteboard.types
         guard !types.isEmpty else { return }
@@ -180,48 +186,50 @@ final class ClipboardBridgeEngine {
             return
 
         case .payload(let payloadId, let base64):
-            // If this is our own active outgoing payload:
-            if let activeSend = pendingSend, activeSend.payloadId == payloadId {
-                if activeSend.trigger == .clientJumpActive && !jumpActive {
+            // If this is our own sent payload (active or recently sent):
+            if var sent = recentSentRecords[payloadId] {
+                if sent.trigger == .clientJumpActive && !jumpActive {
                     // User switched away from Jump Desktop back to a local Mac app: strip Base64 immediately.
-                    restoreSnapshot(activeSend.snapshot, reason: "切出 Jump Desktop，恢复本地纯图片剪贴板")
-                    pendingSend = nil
+                    cancelPendingRestore()
+                    restoreSnapshot(sent.snapshot, reason: "切出 Jump Desktop，已恢复本地纯图片剪贴板 id=\(payloadId.prefix(8))")
+                    sent.restored = true
+                    recentSentRecords[payloadId] = sent
+                    if activeSendId == payloadId {
+                        activeSendId = nil
+                    }
                     lastBridgedImageHash = nil
-                    cancelPendingHostTimeout()
+                } else if sent.restored {
+                    // Remote/Fluid echoed our already-restored payload back: restore cleanly again.
+                    restoreSnapshot(sent.snapshot, reason: "拦截到自身回弹载荷 id=\(payloadId.prefix(8))，已恢复本地纯图片剪贴板")
                 }
                 return
             }
 
-            // Otherwise, this payload arrived from the remote machine -> decode & ACK!
+            // Otherwise, this payload arrived from the remote machine -> decode immediately!
             handleIncomingPayload(payloadId: payloadId, base64: base64)
             return
 
         case .legacyPayload(let base64):
-            // Legacy payload without payloadId (compatible with older Mac clients).
             let syntheticId = "legacy-" + ImageCodec.sha256Hex(Data(base64.utf8)).prefix(12)
-            if let activeSend = pendingSend, activeSend.payloadId == String(syntheticId) {
+            if recentSentRecords[String(syntheticId)] != nil {
                 return
             }
-            handleIncomingPayload(payloadId: String(syntheticId), base64: base64, sendAck: false)
+            handleIncomingPayload(payloadId: String(syntheticId), base64: base64, allowAck: false)
             return
 
         case .plainText:
-            // If a receive commit was pending and clipboard changed to user's own unrelated text/data,
-            // cancel the pending commit so we don't clobber what the user just copied.
             if let commit = pendingReceiveCommit, pasteboard.changeCount != commit.ackChangeCount {
                 logger.debug("检测到用户新剪贴板内容，取消待写入的解码图片 payload=\(commit.payloadId)")
                 cancelPendingReceiveCommit()
             }
         }
 
-        // 2. If clipboard no longer holds an image, clear pending send/origin state when user copied new non-image content.
+        // 2. Non-image content on clipboard: clear active send & remote-origin suppression on poll.
         guard ImageCodec.isBridgeableImage(types: types, pasteboard: pasteboard) else {
-            if pendingSend != nil && reason == "poll" {
-                cancelPendingHostSend()
-                cancelPendingHostTimeout()
-                pendingSend = nil
-            }
             if reason == "poll" {
+                cancelPendingHostSend()
+                cancelPendingRestore()
+                activeSendId = nil
                 remoteOriginImageHash = nil
                 lastBridgedImageHash = nil
             }
@@ -244,7 +252,6 @@ final class ClipboardBridgeEngine {
             return
         }
 
-        // If the user copied a DIFFERENT image locally, clear old remote-origin suppression.
         if let remoteHash = remoteOriginImageHash, remoteHash != currentImageHash {
             remoteOriginImageHash = nil
         }
@@ -258,7 +265,7 @@ final class ClipboardBridgeEngine {
         // 5. Client send path (Local Mac -> Remote Mac / Windows) when Jump Desktop is frontmost.
         if needsClientSend {
             if lastBridgedImageHash != currentImageHash {
-                _ = publishImagePayload(trigger: .clientJumpActive, restoreTimeout: nil)
+                _ = publishImagePayload(trigger: .clientJumpActive, explicitRestoreDelay: nil)
             }
             return
         }
@@ -282,17 +289,14 @@ final class ClipboardBridgeEngine {
             guard !self.isJumpViewerActive() else { return }
             guard self.remoteOriginImageHash != expectedHash else { return }
             guard self.lastBridgedImageHash != expectedHash else { return }
-            _ = self.publishImagePayload(
-                trigger: .hostAutoBidirectional,
-                restoreTimeout: self.config.hostAckTimeoutSeconds
-            )
+            _ = self.publishImagePayload(trigger: .hostAutoBidirectional, explicitRestoreDelay: nil)
         }
         pendingHostSendToken = token
     }
 
     @discardableResult
-    private func publishImagePayload(trigger: SendTrigger, restoreTimeout: TimeInterval?) -> Bool {
-        cancelPendingHostTimeout()
+    private func publishImagePayload(trigger: SendTrigger, explicitRestoreDelay: TimeInterval?) -> Bool {
+        cancelPendingRestore()
 
         let snapshot = pasteboard.snapshot()
         guard !snapshot.isEmpty else { return false }
@@ -308,18 +312,19 @@ final class ClipboardBridgeEngine {
 
         let payloadId = UUID().uuidString
         let textPayload = BridgeProtocol.makePayload(id: payloadId, base64: encoded.transportData.base64EncodedString())
-        let bridgedItems = snapshot.withStringPayload(textPayload)
+        let bridgedItems = snapshot.withStringPayload(textPayload, markTransient: config.markTransient)
 
         let newChangeCount = pasteboard.writeItems(bridgedItems)
         lastObservedChangeCount = newChangeCount
         lastBridgedImageHash = encoded.hash
-        pendingSend = PendingSend(
+        activeSendId = payloadId
+        recentSentRecords[payloadId] = SentRecord(
             payloadId: payloadId,
             snapshot: snapshot,
             imageHash: encoded.hash,
             trigger: trigger,
             startedAt: now(),
-            acknowledged: false
+            restored: false
         )
         sentCount += 1
 
@@ -327,53 +332,71 @@ final class ClipboardBridgeEngine {
         logger.info("已发布图片载荷 id=\(payloadId.prefix(8)) format=\(encoded.formatLabel) size=\(kb)KB trigger=\(trigger)")
         updateStatus("已发送图片 (\(kb) KB, \(encoded.formatLabel))")
 
-        if let timeout = restoreTimeout {
-            let token = scheduler.schedule(after: timeout) { [weak self] in
-                guard let self else { return }
-                self.pendingHostTimeoutToken = nil
-                guard let activeSend = self.pendingSend, activeSend.payloadId == payloadId, !activeSend.acknowledged else {
-                    return
-                }
-                // Only restore if the clipboard still holds our own payload (don't overwrite newer user copy).
-                if let text = self.pasteboard.string(forType: .string),
-                   case .payload(let currentId, _) = BridgeProtocol.parse(text),
-                   currentId == payloadId {
-                    self.restoreSnapshot(activeSend.snapshot, reason: "等待 ACK 超时 (\(String(format: "%.1f", timeout))s)，已恢复纯图片剪贴板")
-                }
-                self.pendingSend = nil
+        // Always schedule an automatic restore of the original image-only clipboard after Jump Desktop
+        // has had ample time to read the payload, so Mac<->Mac requires zero ACK text on the receiver.
+        let restoreDelay = explicitRestoreDelay ?? config.adaptiveRestoreDelay(forPayloadBytes: encoded.transportData.count)
+        let token = scheduler.schedule(after: restoreDelay) { [weak self] in
+            guard let self else { return }
+            self.pendingRestoreToken = nil
+            guard var record = self.recentSentRecords[payloadId], !record.restored else { return }
+            // Only restore if the clipboard still holds our own payload (never overwrite newer user copy).
+            if let text = self.pasteboard.string(forType: .string),
+               case .payload(let currentId, _) = BridgeProtocol.parse(text),
+               currentId == payloadId {
+                self.restoreSnapshot(
+                    record.snapshot,
+                    reason: "发送窗口结束 (\(String(format: "%.1f", restoreDelay))s)，已自动恢复纯图片剪贴板 id=\(payloadId.prefix(8))"
+                )
             }
-            pendingHostTimeoutToken = token
+            record.restored = true
+            self.recentSentRecords[payloadId] = record
+            if self.activeSendId == payloadId {
+                self.activeSendId = nil
+            }
         }
+        pendingRestoreToken = token
 
         return true
     }
 
     private func handleIncomingAck(ackId: String) {
-        guard var send = pendingSend, send.payloadId == ackId else {
+        // Look up in recentSentRecords (not just activeSendId) so late ACKs arriving after
+        // switching away from Jump Desktop or repeated Windows ACKs are always absorbed cleanly.
+        guard var record = recentSentRecords[ackId] else {
             logger.debug("忽略未匹配的 ACK id=\(ackId.prefix(8))")
             return
         }
 
-        cancelPendingHostTimeout()
-        restoreSnapshot(send.snapshot, reason: "收到远端 ACK id=\(ackId.prefix(8))，已恢复纯图片剪贴板")
-        send.acknowledged = true
-        // Retain pendingSend briefly so repeated ACKs from Windows/Fluid are also absorbed cleanly.
-        pendingSend = send
+        if activeSendId == ackId {
+            cancelPendingRestore()
+            activeSendId = nil
+        }
+
+        restoreSnapshot(record.snapshot, reason: "收到远端 ACK id=\(ackId.prefix(8))，已恢复纯图片剪贴板")
+        record.restored = true
+        recentSentRecords[ackId] = record
         updateStatus("同步完成 (已确认 ACK)")
     }
 
-    // MARK: - Incoming (Decode & ACK)
+    // MARK: - Incoming (Decode & Write Immediately)
 
-    private func handleIncomingPayload(payloadId: String, base64: String, sendAck: Bool = true) {
-        cancelPendingReceiveCommit()
+    private func handleIncomingPayload(payloadId: String, base64: String, allowAck: Bool = true) {
         cancelPendingHostSend()
+
+        // If a legacy ACK commit is already scheduled for this exact payload, let it finish instead of resetting endlessly.
+        if let existingCommit = pendingReceiveCommit, existingCommit.payloadId == payloadId {
+            logger.debug("同一载荷 id=\(payloadId.prefix(8)) 正在等待写入，跳过重复重置")
+            return
+        }
+
+        cancelPendingReceiveCommit()
 
         let decoded: DecodedBridgeImage
         let shouldSendAck: Bool
 
         if var cached = recentlyReceived[payloadId] {
             decoded = cached.image
-            if sendAck && cached.ackCount < maxReAckCount {
+            if config.sendAck && allowAck && cached.ackCount < maxReAckCount {
                 cached.ackCount += 1
                 recentlyReceived[payloadId] = cached
                 shouldSendAck = true
@@ -389,25 +412,32 @@ final class ClipboardBridgeEngine {
                 return
             }
             decoded = freshlyDecoded
+            shouldSendAck = config.sendAck && allowAck
             recentlyReceived[payloadId] = CachedReceivedPayload(
                 image: decoded,
                 receivedAt: now(),
-                ackCount: sendAck ? 1 : maxReAckCount
+                ackCount: shouldSendAck ? 1 : maxReAckCount
             )
-            shouldSendAck = sendAck
             receivedCount += 1
             let kb = max(1, decoded.pngData.count / 1024)
             logger.info("收到远端图片 id=\(payloadId.prefix(8)) \(decoded.pixelWidth)x\(decoded.pixelHeight) size=\(kb)KB")
             updateStatus("收到远端图片 (\(decoded.pixelWidth)x\(decoded.pixelHeight), \(kb) KB)")
         }
 
-        // Clear any stale outgoing state since remote clipboard took over.
-        pendingSend = nil
-        cancelPendingHostTimeout()
+        // Clear any stale active send since remote clipboard took over.
+        activeSendId = nil
+        cancelPendingRestore()
 
         if shouldSendAck {
+            // Optional legacy ACK mode (--send-ack): send ACK text briefly (marked transient), then write decoded image.
             let ackText = BridgeProtocol.makeAcknowledgement(id: payloadId)
-            let ackChangeCount = pasteboard.writeString(ackText)
+            let ackItem = NSPasteboardItem()
+            ackItem.setString(ackText, forType: .string)
+            if config.markTransient {
+                ackItem.setData(Data(), forType: BridgeProtocol.transientMarkerType)
+                ackItem.setData(Data(), forType: BridgeProtocol.autoGeneratedMarkerType)
+            }
+            let ackChangeCount = pasteboard.writeItems([ackItem])
             lastObservedChangeCount = ackChangeCount
 
             let token = scheduler.schedule(after: config.ackHoldSeconds) { [weak self] in
@@ -415,14 +445,13 @@ final class ClipboardBridgeEngine {
                 guard let commit = self.pendingReceiveCommit, commit.payloadId == payloadId else { return }
                 self.pendingReceiveCommit = nil
 
-                // Protect against clobbering a brand-new clipboard item copied by the user during ACK hold.
                 if self.pasteboard.changeCount != commit.ackChangeCount {
                     if let currentText = self.pasteboard.string(forType: .string) {
                         switch BridgeProtocol.parse(currentText) {
                         case .payload(let id, _) where id == payloadId:
-                            break // Jump Desktop bounced the same payload back; safe to write decoded image.
+                            break
                         case .acknowledgement(let id) where id == payloadId:
-                            break // Same ACK; safe to write decoded image.
+                            break
                         default:
                             self.logger.debug("ACK 等待期间检测到新剪贴板内容，放弃写入旧图片 id=\(payloadId.prefix(8))")
                             return
@@ -443,6 +472,7 @@ final class ClipboardBridgeEngine {
                 token: token
             )
         } else {
+            // Default Mac<->Mac instant mode: write PNG + TIFF immediately with zero ACK text leakage!
             commitDecodedImage(decoded, payloadId: payloadId)
         }
     }
@@ -459,11 +489,11 @@ final class ClipboardBridgeEngine {
     // MARK: - Helpers
 
     private func restoreSnapshot(_ snapshot: ClipboardSnapshot, reason: String) {
-        let items = snapshot.toPasteboardItems()
+        let items = snapshot.toPasteboardItems(markTransient: config.markTransient)
         guard !items.isEmpty else { return }
         let newCount = pasteboard.writeItems(items)
         lastObservedChangeCount = newCount
-        logger.debug(reason)
+        logger.info(reason)
     }
 
     private func currentPasteboardImageHash(types: [NSPasteboard.PasteboardType]) -> String? {
@@ -476,7 +506,6 @@ final class ClipboardBridgeEngine {
         if types.contains(.png), let png = pasteboard.data(forType: .png), ImageCodec.isPNG(png) {
             computed = ImageCodec.sha256Hex(png)
         } else if types.contains(.tiff), let tiff = pasteboard.data(forType: .tiff) {
-            // Hash converted PNG when TIFF-only so it matches canonical decoded PNG hashes cleanly.
             if let png = ImageCodec.convertToPNGPreservingDPI(tiff) {
                 computed = ImageCodec.sha256Hex(png)
             } else {
@@ -489,11 +518,14 @@ final class ClipboardBridgeEngine {
         return computed
     }
 
-    private func pruneRecentPayloads() {
+    private func pruneCaches() {
         let currentNow = now()
-        if let send = pendingSend, send.acknowledged, currentNow.timeIntervalSince(send.startedAt) > acknowledgedSendTTL {
-            pendingSend = nil
+        recentSentRecords = recentSentRecords.filter { currentNow.timeIntervalSince($0.value.startedAt) <= recentSentTTL }
+        if recentSentRecords.count > maxRecentPayloads {
+            let sorted = recentSentRecords.sorted { $0.value.startedAt > $1.value.startedAt }
+            recentSentRecords = Dictionary(uniqueKeysWithValues: sorted.prefix(maxRecentPayloads).map { ($0.key, $0.value) })
         }
+
         recentlyReceived = recentlyReceived.filter { currentNow.timeIntervalSince($0.value.receivedAt) <= recentPayloadTTL }
         if recentlyReceived.count > maxRecentPayloads {
             let sorted = recentlyReceived.sorted { $0.value.receivedAt > $1.value.receivedAt }
@@ -508,10 +540,10 @@ final class ClipboardBridgeEngine {
         }
     }
 
-    private func cancelPendingHostTimeout() {
-        if let token = pendingHostTimeoutToken {
+    private func cancelPendingRestore() {
+        if let token = pendingRestoreToken {
             scheduler.cancel(token)
-            pendingHostTimeoutToken = nil
+            pendingRestoreToken = nil
         }
     }
 
