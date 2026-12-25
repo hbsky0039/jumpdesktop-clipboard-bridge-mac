@@ -8,7 +8,7 @@ enum BridgeProtocol {
     static let payloadPrefix = "CLIPBOARD_IMAGE_BASE64:"
     static let acknowledgementPrefix = "CLIPBOARD_IMAGE_ACK:"
     static let defaultViewerBundlePrefix = "com.p5sys.jump.mac.viewer"
-    static let version = "1.1.0"
+    static let version = "1.2.0"
 
     /// Standard nspasteboard.org markers that instruct clipboard managers (Paste, Maccy, Raycast, Alfred)
     /// to ignore transient / auto-generated bridge items and avoid polluting history or iCloud sync.
@@ -84,12 +84,17 @@ struct BridgeConfig {
     var menubar: Bool = false
     var verbose: Bool = false
     var sendAck: Bool = false
-    var markTransient: Bool = true
+    /// Do NOT attach TransientType on outgoing Base64 payloads by default because some sync layers
+    /// (e.g. Paste iCloud sync / Universal Clipboard / certain viewers) skip TransientType items.
+    var markPayloadTransient: Bool = false
+    /// Attach TransientType when restoring the original local snapshot to avoid duplicate entries in Paste/Maccy.
+    var markRestoreTransient: Bool = true
     var viewerBundlePrefix: String = BridgeProtocol.defaultViewerBundlePrefix
     var pollIntervalSeconds: TimeInterval = 0.15
     var ackHoldSeconds: TimeInterval = 0.35
     var hostSendDebounceSeconds: TimeInterval = 0.18
-    var restoreDelaySeconds: TimeInterval = 1.20
+    var clientRestoreDelaySeconds: TimeInterval = 8.0
+    var hostRestoreDelaySeconds: TimeInterval = 6.0
     var maxImageBytes: Int = 8 * 1024 * 1024
     var logFilePath: String? = nil
 
@@ -101,9 +106,16 @@ struct BridgeConfig {
         bidirectional && (mode == .host || mode == .both)
     }
 
-    func adaptiveRestoreDelay(forPayloadBytes bytes: Int) -> TimeInterval {
-        let extra = Double(bytes) / (4.0 * 1024.0 * 1024.0)
-        return min(3.2, max(restoreDelaySeconds, restoreDelaySeconds + extra))
+    func adaptiveRestoreDelay(for trigger: ClipboardBridgeEngine.SendTrigger, payloadBytes: Int) -> TimeInterval {
+        let base: TimeInterval
+        switch trigger {
+        case .clientJumpActive:
+            base = clientRestoreDelaySeconds
+        case .hostAutoBidirectional, .manualPush:
+            base = hostRestoreDelaySeconds
+        }
+        let extra = Double(payloadBytes) / (2.0 * 1024.0 * 1024.0)
+        return min(15.0, max(base, base + extra))
     }
 }
 
