@@ -180,9 +180,13 @@ EOF
 
 codesign --force --deep --sign - --identifier "${LABEL}" "${APP_BUNDLE}" >/dev/null 2>&1 || true
 
-# Maintain legacy CLI symlink so existing scripts/commands keep working.
+# Maintain legacy CLI wrapper so existing scripts/commands keep working AND preserve .app Bundle identity for TCC.
 rm -f "${COMPAT_SYMLINK}"
-ln -s "${BINARY_PATH}" "${COMPAT_SYMLINK}"
+cat <<EOF > "${COMPAT_SYMLINK}"
+#!/bin/sh
+exec "${BINARY_PATH}" "\$@"
+EOF
+chmod +x "${COMPAT_SYMLINK}"
 
 # Prevent conflict with the original macOS->Windows bridge daemon if installed on the same Mac.
 if [[ -f "${LEGACY_PLIST}" ]]; then
@@ -245,15 +249,45 @@ EOF
 echo "正在重新加载 LaunchAgent (${LABEL})..."
 USER_DOMAIN="gui/$(id -u)"
 launchctl bootout "${USER_DOMAIN}/${LABEL}" 2>/dev/null || launchctl unload "${PLIST_FILE}" 2>/dev/null || true
-if ! launchctl bootstrap "${USER_DOMAIN}" "${PLIST_FILE}" 2>/dev/null; then
-    launchctl load "${PLIST_FILE}"
+
+# Wait for launchd to finish asynchronous teardown of the previous process before bootstrapping.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! launchctl print "${USER_DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.15
+done
+
+LOADED=false
+for _ in 1 2 3 4 5; do
+    if launchctl bootstrap "${USER_DOMAIN}" "${PLIST_FILE}" 2>/dev/null; then
+        LOADED=true
+        break
+    fi
+    sleep 0.3
+done
+
+if [[ "${LOADED}" != "true" ]]; then
+    if launchctl load "${PLIST_FILE}" 2>/dev/null; then
+        LOADED=true
+    fi
 fi
 
-sleep 0.5
+if [[ "${LOADED}" != "true" ]]; then
+    echo "错误: LaunchAgent 加载失败，请执行 launchctl bootstrap \"${USER_DOMAIN}\" \"${PLIST_FILE}\" 查看详情。" >&2
+    exit 1
+fi
+
+sleep 0.6
+if ! launchctl print "${USER_DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+    echo "错误: LaunchAgent 启动后未能保持运行，请检查日志: ${ERR_FILE}" >&2
+    exit 1
+fi
+
 echo ""
 echo "安装完成！"
 echo "  应用路径:   ${APP_BUNDLE}"
-echo "  兼容软链:   ${COMPAT_SYMLINK}"
+echo "  兼容入口:   ${COMPAT_SYMLINK}"
 echo "  LaunchAgent: ${PLIST_FILE}"
 echo "  运行日志:   ${LOG_FILE}"
 
