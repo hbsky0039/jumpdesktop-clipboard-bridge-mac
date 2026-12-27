@@ -2,8 +2,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_VERSION="1.3.0"
+APP_DIR="${HOME}/Applications"
+APP_BUNDLE="${APP_DIR}/JumpClipboardBridge.app"
+APP_CONTENTS="${APP_BUNDLE}/Contents"
+APP_MACOS="${APP_CONTENTS}/MacOS"
+BINARY_PATH="${APP_MACOS}/JumpClipboardBridge"
 INSTALL_DIR="${HOME}/.jump_clipboard_bridge_mac"
-BINARY_PATH="${INSTALL_DIR}/JumpClipboardBridge"
+COMPAT_SYMLINK="${INSTALL_DIR}/JumpClipboardBridge"
 LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
 LABEL="com.jump.clipboard-bridge-mac"
 PLIST_FILE="${LAUNCH_AGENTS_DIR}/${LABEL}.plist"
@@ -31,19 +37,19 @@ Jump Desktop Mac <-> Mac 剪贴板图片同步安装脚本
 角色说明:
   client   本地控制端 Mac（运行 Jump Desktop 的那台 Mac）
            - 切入 Jump Desktop 时自动发送本地图片（兼容远程 Mac 与远程 Windows）
-           - 切出 Jump Desktop 或收到 ACK 后无损恢复本地原始剪贴板
+           - 切出 Jump Desktop 或发送窗口结束后无损恢复本地原始剪贴板
            - 自动接收远程 Mac 回传的图片
 
   host     远程被控端 Mac（被 Jump Desktop 远程连接的那台 Mac）
            - 默认安全模式：自动接收并解码本地 Mac 发来的图片（对远程 Mac 本机复制零干扰）
-           - 加 --bidirectional 可开启「远程 Mac -> 本地 Mac」自动回传
+           - 加 --bidirectional 可开启「远程 Mac -> 本地 Mac」自动回传（建议授权辅助功能启用本机 Cmd+V 防粘出 Base64 保护）
 
   both     双角色模式（两台 Mac 会互相远程控制时适用）
            - Jump Desktop 在前台时当 client，不在前台时当 host 接收
 
 常用选项:
   --bidirectional           开启「远程 -> 本地」自动回传（仅 host / both 生效）
-  --menubar                 启用顶部菜单栏状态图标（可随时一键推送/暂停/切换双向）
+  --menubar                 启用顶部菜单栏状态图标（可随时一键推送/暂停/切换双向/授权粘贴保护）
   --max-image-mb <N>        单图最大传输体积 MB（默认 8，超出自动压缩）
   --viewer-bundle-id <id>   自定义远程桌面客户端 Bundle ID 前缀（默认 com.p5sys.jump.mac.viewer）
   --prebuilt                直接安装 ./bin/JumpClipboardBridge 预编译文件（远程 Mac 无 Xcode CLT 时适用）
@@ -51,12 +57,12 @@ Jump Desktop Mac <-> Mac 剪贴板图片同步安装脚本
 
 示例:
   # 1. 本地 Mac（控制端）
-  ./install.sh client
+  ./install.sh client --menubar
 
-  # 2. 远程 Mac（被控端，单向接收，最稳零干扰）
-  ./install.sh host
+  # 2. 远程 Mac（被控端，单向接收，零干扰免辅助功能权限）
+  ./install.sh host --menubar
 
-  # 3. 远程 Mac（被控端，自动双向同步 + 菜单栏快捷图标）
+  # 3. 远程 Mac（被控端，自动双向同步 + 菜单栏快捷图标 + Cmd+V 防 Base64 保护）
   ./install.sh host --bidirectional --menubar
 EOF
 }
@@ -114,10 +120,10 @@ if [[ -z "${MODE}" ]]; then
     exit 2
 fi
 
-echo "=== Jump Desktop Clipboard Bridge (Mac <-> Mac) 安装程序 ==="
+echo "=== Jump Desktop Clipboard Bridge (Mac <-> Mac) v${APP_VERSION} 安装程序 ==="
 echo "安装角色: ${MODE} | 自动双向回传: ${BIDIRECTIONAL} | 菜单栏图标: ${MENUBAR}"
 
-mkdir -p "${INSTALL_DIR}" "${LAUNCH_AGENTS_DIR}" "${LOG_DIR}"
+mkdir -p "${APP_MACOS}" "${INSTALL_DIR}" "${LAUNCH_AGENTS_DIR}" "${LOG_DIR}"
 
 PREBUILT_CANDIDATE="${SCRIPT_DIR}/bin/JumpClipboardBridge"
 if [[ "${USE_PREBUILT}" == "true" ]]; then
@@ -139,6 +145,44 @@ else
     echo "请运行 xcode-select --install，或在另一台 Mac 上执行 ./build.sh --universal 后连同 bin/ 目录一起拷贝过来。" >&2
     exit 1
 fi
+
+# Package as a proper macOS .app bundle so TCC (Accessibility) recognizes a clean named app.
+cat <<EOF > "${APP_CONTENTS}/Info.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>JumpClipboardBridge</string>
+    <key>CFBundleExecutable</key>
+    <string>JumpClipboardBridge</string>
+    <key>CFBundleIdentifier</key>
+    <string>${LABEL}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>JumpClipboardBridge</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${APP_VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+codesign --force --deep --sign - --identifier "${LABEL}" "${APP_BUNDLE}" >/dev/null 2>&1 || true
+
+# Maintain legacy CLI symlink so existing scripts/commands keep working.
+rm -f "${COMPAT_SYMLINK}"
+ln -s "${BINARY_PATH}" "${COMPAT_SYMLINK}"
 
 # Prevent conflict with the original macOS->Windows bridge daemon if installed on the same Mac.
 if [[ -f "${LEGACY_PLIST}" ]]; then
@@ -208,12 +252,27 @@ fi
 sleep 0.5
 echo ""
 echo "安装完成！"
-echo "  程序路径: ${BINARY_PATH}"
+echo "  应用路径:   ${APP_BUNDLE}"
+echo "  兼容软链:   ${COMPAT_SYMLINK}"
 echo "  LaunchAgent: ${PLIST_FILE}"
-echo "  运行日志: ${LOG_FILE}"
+echo "  运行日志:   ${LOG_FILE}"
+
+if [[ "${BIDIRECTIONAL}" == "true" && ( "${MODE}" == "host" || "${MODE}" == "both" ) ]]; then
+    echo ""
+    if "${BINARY_PATH}" check-accessibility >/dev/null 2>&1; then
+        echo "✓ 本机 Cmd+V 防粘出 Base64 保护（辅助功能）已生效！"
+    else
+        echo "⚠️  重要提示（防止被控端本机按 Cmd+V 时把 Base64 文本一起粘出）："
+        echo "   请点击顶部菜单栏图标 ->「开启本机 Cmd+V 防 Base64 保护（点此授权）」"
+        echo "   或执行以下命令打开授权页，勾选 ${APP_BUNDLE}："
+        echo "     ${COMPAT_SYMLINK} request-accessibility"
+        echo "   （授权后 2.5 秒内自动生效，无需重启；若重装升级后开关仍显示开启但未生效，先关再开一次即可。）"
+    fi
+fi
+
 echo ""
 echo "常用排查与快捷命令:"
-echo "  查看状态:   ${BINARY_PATH} inspect"
-echo "  手动推送:   ${BINARY_PATH} push"
+echo "  查看状态:   ${COMPAT_SYMLINK} inspect"
+echo "  手动推送:   ${COMPAT_SYMLINK} push"
 echo "  实时日志:   tail -f \"${LOG_FILE}\""
 echo "  卸载服务:   ${SCRIPT_DIR}/uninstall.sh"

@@ -5,6 +5,7 @@ struct BridgeStatusSummary {
     var mode: BridgeMode
     var bidirectional: Bool
     var paused: Bool
+    var pasteGuardActive: Bool
     var lastEvent: String
     var sentCount: Int
     var receivedCount: Int
@@ -49,6 +50,7 @@ final class ClipboardBridgeEngine {
     private let now: () -> Date
 
     private(set) var isPaused: Bool = false
+    private(set) var pasteGuardActive: Bool = false
     private(set) var sentCount: Int = 0
     private(set) var receivedCount: Int = 0
     private(set) var lastEvent: String = "就绪"
@@ -95,10 +97,17 @@ final class ClipboardBridgeEngine {
             mode: config.mode,
             bidirectional: config.bidirectional,
             paused: isPaused,
+            pasteGuardActive: pasteGuardActive,
             lastEvent: lastEvent,
             sentCount: sentCount,
             receivedCount: receivedCount
         )
+    }
+
+    func setPasteGuardActive(_ active: Bool) {
+        guard pasteGuardActive != active else { return }
+        pasteGuardActive = active
+        onStatusChange?(statusSummary)
     }
 
     func setPaused(_ paused: Bool) {
@@ -149,6 +158,85 @@ final class ClipboardBridgeEngine {
     func handleActiveAppChanged() {
         guard !isPaused else { return }
         processClipboard(reason: "app-switch")
+    }
+
+    /// Invoked synchronously right before Cmd+V reaches a local app (via CGEventTap).
+    /// 1) Strips any active outgoing Base64 payload on this Mac so local apps paste pure image only.
+    /// 2) Synchronously decodes a brand-new incoming remote payload that arrived before pollTimer ticked.
+    @discardableResult
+    func prepareForLocalPaste() -> Bool {
+        guard !isPaused else { return false }
+
+        // While Jump Desktop is frontmost on the local controlling Mac, Cmd+V targets the remote machine,
+        // so do NOT strip the client's outgoing payload.
+        if isJumpViewerActive() {
+            return false
+        }
+
+        // Fast path 1: strip our active outgoing payload (e.g. hostAutoBidirectional / manualPush).
+        if let sendId = activeSendId, var record = recentSentRecords[sendId], !record.restored {
+            cancelPendingRestore()
+            cancelPendingHostSend()
+            if pasteboard.types.contains(.string),
+               let text = pasteboard.string(forType: .string),
+               case .payload(let currentId, _) = BridgeProtocol.parse(text),
+               currentId == sendId {
+                restoreSnapshot(
+                    record.snapshot,
+                    reason: "检测到本机 Cmd+V 粘贴，已提前剥离 Base64 并恢复纯图片 id=\(sendId.prefix(8))"
+                )
+                record.restored = true
+                recentSentRecords[sendId] = record
+                activeSendId = nil
+                updateStatus("本机粘贴已自动剥离 Base64")
+                return true
+            }
+            record.restored = true
+            recentSentRecords[sendId] = record
+            activeSendId = nil
+        }
+
+        // Fast path 2: if pasteboard changed within the last <150ms (before pollTimer ticked),
+        // synchronously decode an incoming remote image or strip any echoed own payload.
+        let currentCount = pasteboard.changeCount
+        if currentCount != lastObservedChangeCount {
+            if pasteboard.types.contains(.string), let text = pasteboard.string(forType: .string) {
+                switch BridgeProtocol.parse(text) {
+                case .payload(let payloadId, let base64):
+                    if var sent = recentSentRecords[payloadId] {
+                        cancelPendingRestore()
+                        restoreSnapshot(sent.snapshot, reason: "本机 Cmd+V 拦截到自身回弹载荷，已恢复纯图片 id=\(payloadId.prefix(8))")
+                        sent.restored = true
+                        recentSentRecords[payloadId] = sent
+                        if activeSendId == payloadId { activeSendId = nil }
+                        return true
+                    }
+                    // Keep synchronous decode bounded (< ~2.2MB image -> < 25ms) so CGEventTap stays snappy.
+                    if base64.count <= 3_000_000 {
+                        lastObservedChangeCount = currentCount
+                        handleIncomingPayload(payloadId: payloadId, base64: base64)
+                        return true
+                    }
+                case .legacyPayload(let base64):
+                    if base64.count <= 3_000_000 {
+                        lastObservedChangeCount = currentCount
+                        let syntheticId = "legacy-" + ImageCodec.sha256Hex(Data(base64.utf8)).prefix(12)
+                        handleIncomingPayload(payloadId: String(syntheticId), base64: base64, allowAck: false)
+                        return true
+                    }
+                case .acknowledgement(let ackId):
+                    if recentSentRecords[ackId] != nil {
+                        lastObservedChangeCount = currentCount
+                        handleIncomingAck(ackId: ackId)
+                        return true
+                    }
+                case .plainText:
+                    break
+                }
+            }
+        }
+
+        return false
     }
 
     /// Manually push the current clipboard image to the remote machine (works in any mode).

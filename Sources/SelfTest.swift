@@ -203,7 +203,10 @@ enum SelfTestRunner {
             ("9. 兼容老版本无 payloadId 的 Base64 载荷格式", testLegacyPayloadCompatibility),
             ("10. 超大图片自动压缩降级与手动 push 模式", testOversizedImageCompressionAndManualPush),
             ("11. 真实系统命名 NSPasteboard (隔离于 general) 读写验证", testRealNamedSystemPasteboard),
-            ("12. 双角色 both 模式互控切换（Mac A <-> Mac B）", testBothModeMutualControl)
+            ("12. 双角色 both 模式互控切换（Mac A <-> Mac B）", testBothModeMutualControl),
+            ("13. 被控端本机 Cmd+V 粘贴前同步剥离 Base64（绝不把 Base64 粘入本机应用）", testHostPrePasteStripsBase64),
+            ("14. 控制端 Jump 前台 Cmd+V 不剥离，本机前台 Cmd+V 抢先同步解码入站图", testClientPrePasteGuardSemantics),
+            ("15. LocalPasteGuard Cmd+V 快捷键识别（含 Shift/Option/Dvorak 与误触排除）", testPasteShortcutMatching)
         ]
 
         var passed = 0
@@ -668,5 +671,87 @@ enum SelfTestRunner {
         try expect(pbA.data(forType: .png) == img2, "Mac B -> Mac A 应立即成功同步")
         scheduler.advance(by: 8.5)
         try expect(pbB.string(forType: .string) == nil, "Mac B 应已自动恢复纯图片")
+    }
+
+    private static func testHostPrePasteStripsBase64() throws {
+        let scheduler = FakeScheduler()
+        let hostPB = MockPasteboard()
+        let hostWS = MockWorkspace(bundleId: "com.google.antigravity")
+
+        var hostCfg = BridgeConfig()
+        hostCfg.mode = .host
+        hostCfg.bidirectional = true
+
+        let host = ClipboardBridgeEngine(config: hostCfg, pasteboard: hostPB, workspace: hostWS, scheduler: scheduler, now: { scheduler.currentDate })
+
+        let png = try makeTestPNG(width: 160, height: 90, dpi: 144.0, color: (18, 120, 210, 255))
+        guard let tiff = ImageCodec.convertToTIFFPreservingDPI(png) else {
+            throw TestFailure(description: "TIFF 生成失败")
+        }
+
+        // User copies image on controlled Mac (host --bidirectional).
+        hostPB.setRawSnapshot([(.png, png), (.tiff, tiff)])
+        host.pollClipboard()
+
+        // After 0.18s debounce, host publishes Base64 alongside PNG+TIFF.
+        scheduler.advance(by: 0.25)
+        try expect((hostPB.string(forType: .string) ?? "").hasPrefix(BridgeProtocol.payloadPrefix), "双向模式下 0.18s 后应发布 Base64")
+
+        // User presses Cmd+V inside Antigravity on the controlled Mac at t=0.5s!
+        scheduler.advance(by: 0.25)
+        let stripped = host.prepareForLocalPaste()
+        try expect(stripped, "本机 Cmd+V 保护应立即命中并剥离 Base64")
+        try expect(hostPB.string(forType: .string) == nil, "剥离后绝不能残留 Base64 文本")
+        try expect(hostPB.data(forType: .png) == png, "剥离后原 PNG 必须完整保留")
+        try expect(hostPB.data(forType: .tiff) == tiff, "剥离后原 TIFF 必须完整保留")
+
+        // Subsequent polls / repeated Cmd+V must NOT re-publish Base64 for the same image!
+        let sendsAfterFirstPaste = host.sentCount
+        host.pollClipboard()
+        scheduler.advance(by: 1.0)
+        try expect(host.sentCount == sendsAfterFirstPaste, "剥离恢复后不应再次对同一张图重复叠加 Base64")
+        try expect(hostPB.string(forType: .string) == nil, "再次粘贴前仍应保持纯图片剪贴板")
+    }
+
+    private static func testClientPrePasteGuardSemantics() throws {
+        let scheduler = FakeScheduler()
+        let clientPB = MockPasteboard()
+        let clientWS = MockWorkspace(bundleId: "com.p5sys.jump.mac.viewer")
+
+        var clientCfg = BridgeConfig()
+        clientCfg.mode = .client
+
+        let client = ClipboardBridgeEngine(config: clientCfg, pasteboard: clientPB, workspace: clientWS, scheduler: scheduler, now: { scheduler.currentDate })
+        let png = try makeTestPNG(width: 96, height: 64, color: (60, 180, 75, 255))
+
+        // Case A: While Jump Desktop IS frontmost, Cmd+V goes to the remote machine -> MUST NOT strip client's outgoing payload!
+        clientPB.setRawSnapshot([(.png, png)])
+        client.pollClipboard()
+        try expect((clientPB.string(forType: .string) ?? "").hasPrefix(BridgeProtocol.payloadPrefix), "Jump 前台应发布 Base64")
+        let strippedInJump = client.prepareForLocalPaste()
+        try expect(!strippedInJump, "Jump Desktop 前台按 Cmd+V 不应剥离发往远端的载荷")
+        try expect((clientPB.string(forType: .string) ?? "").hasPrefix(BridgeProtocol.payloadPrefix), "Jump 前台载荷应完好保留")
+
+        // Case B: User switches to local Antigravity and a remote image arrives <150ms ago (before pollTimer ticks).
+        clientWS.frontmostBundleIdentifier = "com.google.antigravity"
+        client.handleActiveAppChanged()
+        let remoteImg = try makeTestPNG(width: 72, height: 72, color: (230, 50, 90, 255))
+        clientPB.writeString(BridgeProtocol.makePayload(id: "fast-remote-1", base64: remoteImg.base64EncodedString()))
+
+        // Without waiting for pollClipboard(), Cmd+V arrives immediately -> prepareForLocalPaste() decodes synchronously!
+        let decodedSynchronously = client.prepareForLocalPaste()
+        try expect(decodedSynchronously, "本机按 Cmd+V 时应抢先同步解码刚到达的远端图片")
+        try expect(clientPB.string(forType: .string) == nil, "同步解码后不应残留 Base64 文本")
+        try expect(clientPB.data(forType: .png) == remoteImg, "同步解码后应立刻写入纯 PNG 图片")
+    }
+
+    private static func testPasteShortcutMatching() throws {
+        try expect(LocalPasteGuard.isPasteShortcut(keyCode: 9, flags: .maskCommand, unicodeCharacter: nil), "标准 Cmd+V 应命中")
+        try expect(LocalPasteGuard.isPasteShortcut(keyCode: 9, flags: [.maskCommand, .maskShift], unicodeCharacter: nil), "Cmd+Shift+V 应命中")
+        try expect(LocalPasteGuard.isPasteShortcut(keyCode: 9, flags: [.maskCommand, .maskAlternate, .maskShift], unicodeCharacter: nil), "Cmd+Opt+Shift+V 应命中")
+        try expect(LocalPasteGuard.isPasteShortcut(keyCode: 47, flags: .maskCommand, unicodeCharacter: "v"), "非 QWERTY 布局字符 v 应命中")
+        try expect(!LocalPasteGuard.isPasteShortcut(keyCode: 9, flags: [], unicodeCharacter: "v"), "普通按键 v 不应命中")
+        try expect(!LocalPasteGuard.isPasteShortcut(keyCode: 9, flags: [.maskCommand, .maskControl], unicodeCharacter: "v"), "Ctrl+Cmd+V 不应误判为粘贴")
+        try expect(!LocalPasteGuard.isPasteShortcut(keyCode: 8, flags: .maskCommand, unicodeCharacter: "c"), "Cmd+C 不应命中")
     }
 }

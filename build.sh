@@ -52,6 +52,7 @@ run_tool() {
 SOURCES=(
     "${SCRIPT_DIR}/Sources/Protocol.swift"
     "${SCRIPT_DIR}/Sources/PasteboardAdapter.swift"
+    "${SCRIPT_DIR}/Sources/LocalPasteGuard.swift"
     "${SCRIPT_DIR}/Sources/ClipboardBridgeEngine.swift"
     "${SCRIPT_DIR}/Sources/MenuBarController.swift"
     "${SCRIPT_DIR}/Sources/SelfTest.swift"

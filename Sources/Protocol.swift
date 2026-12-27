@@ -8,7 +8,7 @@ enum BridgeProtocol {
     static let payloadPrefix = "CLIPBOARD_IMAGE_BASE64:"
     static let acknowledgementPrefix = "CLIPBOARD_IMAGE_ACK:"
     static let defaultViewerBundlePrefix = "com.p5sys.jump.mac.viewer"
-    static let version = "1.2.0"
+    static let version = "1.3.0"
 
     /// Standard nspasteboard.org markers that instruct clipboard managers (Paste, Maccy, Raycast, Alfred)
     /// to ignore transient / auto-generated bridge items and avoid polluting history or iCloud sync.

@@ -10,11 +10,13 @@ private func printUsage() {
     Jump Desktop Clipboard Bridge for macOS <-> macOS (v\(BridgeProtocol.version))
 
     用法:
-      JumpClipboardBridge run [选项]       启动常驻剪贴板同步守护进程
-      JumpClipboardBridge push [选项]      手动将当前剪贴板图片发送给对端（单次触发）
-      JumpClipboardBridge inspect          检查当前剪贴板类型、前台应用与运行状态
-      JumpClipboardBridge self-test        运行内置隔离端到端自测（不修改系统主剪贴板）
-      JumpClipboardBridge --version        显示版本号
+      JumpClipboardBridge run [选项]            启动常驻剪贴板同步守护进程
+      JumpClipboardBridge push [选项]           手动将当前剪贴板图片发送给对端（单次触发）
+      JumpClipboardBridge inspect               检查当前剪贴板类型、前台应用、权限与运行状态
+      JumpClipboardBridge check-accessibility   检查是否已授予辅助功能权限（返回码 0=已授权 1=未授权）
+      JumpClipboardBridge request-accessibility 弹出系统授权提示并打开辅助功能设置页
+      JumpClipboardBridge self-test             运行内置隔离端到端自测（不修改系统主剪贴板）
+      JumpClipboardBridge --version             显示版本号
 
     run 选项:
       --mode <client|host|both>   运行角色（默认: both）
@@ -151,6 +153,7 @@ final class DaemonRunner: NSObject {
     private let config: BridgeConfig
     private let logger: BridgeLogger
     private var pollTimer: Timer?
+    private var pasteGuard: LocalPasteGuard?
     private var menuBarController: MenuBarController?
     private var sigIntSource: DispatchSourceSignal?
     private var sigTermSource: DispatchSourceSignal?
@@ -186,8 +189,20 @@ final class DaemonRunner: NSObject {
         RunLoop.main.add(timer, forMode: .common)
         self.pollTimer = timer
 
+        if config.mode == .host || config.mode == .both {
+            let guardObj = LocalPasteGuard(logger: logger)
+            guardObj.onBeforeLocalPaste = { [weak self] in
+                _ = self?.engine.prepareForLocalPaste()
+            }
+            guardObj.onStateChange = { [weak self] active in
+                self?.engine.setPasteGuardActive(active)
+            }
+            self.pasteGuard = guardObj
+            guardObj.start(warnIfUntrusted: config.bidirectional)
+        }
+
         logger.info(
-            "JumpClipboardBridge v\(BridgeProtocol.version) 已启动 | mode=\(config.mode.rawValue) | bidirectional=\(config.bidirectional) | menubar=\(config.menubar) | maxImageMB=\(config.maxImageBytes / (1024 * 1024))"
+            "JumpClipboardBridge v\(BridgeProtocol.version) 已启动 | mode=\(config.mode.rawValue) | bidirectional=\(config.bidirectional) | menubar=\(config.menubar) | pasteGuard=\(pasteGuard?.isActive ?? false) | maxImageMB=\(config.maxImageBytes / (1024 * 1024))"
         )
 
         DispatchQueue.main.async { [weak self] in
@@ -197,11 +212,19 @@ final class DaemonRunner: NSObject {
         if config.menubar {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
-            menuBarController = MenuBarController(engine: engine, logFilePath: config.logFilePath)
+            menuBarController = MenuBarController(
+                engine: engine,
+                logFilePath: config.logFilePath,
+                onRequestPasteGuardPermission: { [weak self] in
+                    self?.pasteGuard?.requestPermissionAndOpenSettings()
+                }
+            )
             app.run()
+            pasteGuard?.stop()
             removePidFileIfOwned()
         } else {
             CFRunLoopRun()
+            pasteGuard?.stop()
             removePidFileIfOwned()
         }
     }
@@ -236,6 +259,7 @@ final class DaemonRunner: NSObject {
 
     private func shutdown(signalName: String) {
         logger.info("收到 \(signalName)，正在安全退出...")
+        pasteGuard?.stop()
         engine.setPaused(true)
         pollTimer?.invalidate()
         removePidFileIfOwned()
@@ -288,8 +312,11 @@ private func runManualPush(args: [String]) -> Int32 {
 private func runInspect() -> Int32 {
     let pb = SystemPasteboardAdapter()
     let frontApp = NSWorkspace.shared.frontmostApplication
+    let trusted = LocalPasteGuard.isAccessibilityTrusted(prompt: false)
     print("JumpClipboardBridge v\(BridgeProtocol.version)")
+    print("应用路径: \(Bundle.main.bundlePath)")
     print("后台守护进程: \(isDaemonRunning().map { "运行中 (PID \($0))" } ?? "未运行")")
+    print("辅助功能权限 (本机 Cmd+V 防 Base64 保护): \(trusted ? "已授权" : "未授权")")
     print("当前前台应用: \(frontApp?.localizedName ?? "未知") (\(frontApp?.bundleIdentifier ?? "nil"))")
     print("剪贴板 changeCount: \(pb.changeCount)")
     print("剪贴板类型 (\(pb.types.count)): \(pb.types.map(\.rawValue).joined(separator: ", "))")
@@ -307,6 +334,23 @@ private func runInspect() -> Int32 {
         }
     }
     return 0
+}
+
+private func runCheckAccessibility() -> Int32 {
+    let trusted = LocalPasteGuard.isAccessibilityTrusted(prompt: false)
+    print(trusted ? "辅助功能权限: 已授权" : "辅助功能权限: 未授权")
+    return trusted ? 0 : 1
+}
+
+private func runRequestAccessibility() -> Int32 {
+    let trusted = LocalPasteGuard.isAccessibilityTrusted(prompt: true)
+    if trusted {
+        print("辅助功能权限已授权。")
+        return 0
+    }
+    LocalPasteGuard.openAccessibilitySettings()
+    print("已打开「系统设置 -> 隐私与安全性 -> 辅助功能」，请勾选 JumpClipboardBridge（位于 ~/Applications/JumpClipboardBridge.app）。")
+    return 1
 }
 
 var activeDaemonRunner: DaemonRunner?
@@ -332,6 +376,10 @@ func entryMain() {
         exit(runManualPush(args: rest))
     case "inspect":
         exit(runInspect())
+    case "check-accessibility":
+        exit(runCheckAccessibility())
+    case "request-accessibility":
+        exit(runRequestAccessibility())
     case "self-test":
         exit(SelfTestRunner.runAll())
     case "--version", "-v", "version":

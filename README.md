@@ -16,9 +16,10 @@ Jump Desktop 的 Fluid 协议在 macOS <-> macOS 之间默认**只自动同步�
 ## 相比原版（macOS -> Windows）的主要增强
 
 - **原生 macOS 接收端（Host）**：替代 Windows 的 `sync_clipboard.ps1`，用 Swift + ImageIO 直接解码，同步耗时从 ~3.5s 降至 **~0.5s**。
-- **支持单向与双向同步**：
-  - 默认 `host` 模式只负责**本地 Mac -> 远程 Mac**（零干扰远程 Mac 日常本地复制粘贴）。
-  - 加 `--bidirectional` 可开启**远程 Mac -> 本地 Mac** 自动回传，内置 SHA-256 内容指纹防乒乓死循环与 1.6s 超时自动恢复机制。
+- **支持单向与双向同步 + 本机 `Cmd+V` 防粘出 Base64 保护（v1.3.0）**：
+  - 默认 `host` 模式只负责**本地 Mac -> 远程 Mac**（零干扰远程 Mac 日常本地复制粘贴，无需辅助功能权限）。
+  - 加 `--bidirectional` 可开启**远程 Mac -> 本地 Mac** 自动回传，内置 SHA-256 内容指纹防乒乓死循环与 6 秒发送窗口自动恢复。
+  - **解决被控端本机粘贴带出 Base64 的问题**：`v1.3.0+` 将守护进程打包为标准 `~/Applications/JumpClipboardBridge.app`，并在被控端内置 `CGEventTap` 本机 `Cmd+V` 粘贴保护——当你在被控端截图后直接在本机（如 Antigravity / 微信 / 浏览器 / 备忘录）按 `Cmd+V` 时，保护器会在按键抵达目标应用前 **~1ms 内同步剥离 Base64 文本、恢复纯图片**，彻底避免同时粘出缩略图和大段 Base64 字符！
   - 随时可用 `push` 命令或菜单栏按钮手动单次把远程图片推回本地。
 - **修复原版多处兼容问题**：
   - 支持**仅 PNG（无 TIFF）**剪贴板来源（如 Snipaste、PixPin、Chrome、Figma、Electron 应用），直接透传原 PNG，不重复转码。
@@ -63,13 +64,14 @@ chmod +x build.sh install.sh uninstall.sh
 **方式 B：自动双向同步（本地 Mac <-> 远程 Mac 互传截图）**
 
 ```bash
-./install.sh host --bidirectional
+./install.sh host --bidirectional --menubar
 ```
 
-> 可同时加上 `--menubar`，随时在远程 Mac 顶部菜单栏一键开关「自动双向回传」或点击「立即发送当前剪贴板图片」：
-> ```bash
-> ./install.sh host --bidirectional --menubar
-> ```
+> **重要（开启 `--bidirectional` 时强烈推荐）**：
+> 为避免在被控端截图后直接在本机按 `Cmd+V` 粘贴时把 Base64 文本一起粘出来，安装完成后请点击远程 Mac 顶部菜单栏图标 -> **「开启本机 Cmd+V 防 Base64 保护（点此授权）」**（或执行 `~/.jump_clipboard_bridge_mac/JumpClipboardBridge request-accessibility`），在 **系统设置 -> 隐私与安全性 -> 辅助功能** 中勾选 `~/Applications/JumpClipboardBridge.app`。
+> - 授权后 2.5 秒内自动生效，无需重启进程，顶部菜单栏会显示 `✓ 本机 Cmd+V 防粘出 Base64 已开启`。
+> - 升级重编译后若开关显示已开但菜单栏仍提示未授权，在辅助功能列表中先取消勾选再重新勾选一次即可。
+> - 如不想授予辅助功能权限，直接改用方式 A（单向模式），需要把远程图传回本地时点菜单栏「立即发送当前剪贴板图片」即可。
 
 **方式 C：两台 Mac 互控（`both` 模式）**
 

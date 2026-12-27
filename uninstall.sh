@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
+APP_BUNDLE="${HOME}/Applications/JumpClipboardBridge.app"
 INSTALL_DIR="${HOME}/.jump_clipboard_bridge_mac"
 LABEL="com.jump.clipboard-bridge-mac"
 PLIST_FILE="${HOME}/Library/LaunchAgents/${LABEL}.plist"
@@ -15,6 +16,11 @@ if [[ -f "${PLIST_FILE}" ]]; then
 else
     launchctl bootout "${USER_DOMAIN}/${LABEL}" 2>/dev/null || true
     echo "未找到 LaunchAgent 文件，已跳过。"
+fi
+
+if [[ -d "${APP_BUNDLE}" ]]; then
+    rm -rf "${APP_BUNDLE}"
+    echo "已删除应用包: ${APP_BUNDLE}"
 fi
 
 if [[ -d "${INSTALL_DIR}" ]]; then
